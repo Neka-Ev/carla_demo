@@ -1,0 +1,37 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Packaging and build outputs
+build/
+dist/
+*.egg-info/
+
+# Test and tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE and editor state
+.vscode/
+.idea/
+
+# Logs and local runtime outputs
+*.log
+manual_recording.rec
+_out/
+output/
+outputs/
+
+# OS metadata
+.DS_Store
+Thumbs.db
