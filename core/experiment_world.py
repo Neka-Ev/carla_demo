@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import random
+from typing import List
+
+from utils.carla_setup import setup_carla_path
+
+setup_carla_path()
+
+import carla
+
+from utils.helpers import get_actor_blueprints
+
+
+class ExperimentWorld:
+    """Small CARLA world wrapper for synchronous, headless experiments."""
+
+    def __init__(self, client: "carla.Client", config):
+        self.client = client
+        self.config = config
+        self.world = None
+        self.map = None
+        self.original_settings = None
+        self.actors: List["carla.Actor"] = []
+        self.sensors: List["carla.Actor"] = []
+        self.ego = None
+        self.targets: List["carla.Vehicle"] = []
+
+    def setup(self):
+        world = self.client.get_world()
+        if not world.get_map().name.endswith(self.config.town):
+            world = self.client.load_world(self.config.town)
+        self.world = world
+        self.map = world.get_map()
+        self.original_settings = world.get_settings()
+
+        settings = world.get_settings()
+        settings.synchronous_mode = True
+        settings.fixed_delta_seconds = self.config.fixed_delta_seconds
+        settings.no_rendering_mode = self.config.no_rendering
+        world.apply_settings(settings)
+
+        random.seed(self.config.seed)
+        self.world.tick()
+        return self
+
+    def spawn_ego(self, transform):
+        self.ego = self._spawn_vehicle(
+            transform,
+            self.config.ego_filter,
+            role_name="hero",
+        )
+        return self.ego
+
+    def spawn_target(self, transform, role_name="target"):
+        target = self._spawn_vehicle(
+            transform,
+            self.config.target_filter,
+            role_name=role_name,
+        )
+        self.targets.append(target)
+        return target
+
+    def tick(self):
+        snapshot = self.world.tick()
+        if hasattr(snapshot, "timestamp"):
+            return snapshot
+        return self.world.get_snapshot()
+
+    def destroy(self):
+        for sensor in list(self.sensors):
+            try:
+                sensor.stop()
+            except RuntimeError:
+                pass
+            try:
+                sensor.destroy()
+            except RuntimeError:
+                pass
+        self.sensors = []
+
+        for actor in reversed(self.actors):
+            try:
+                if actor is not None and actor.is_alive:
+                    actor.destroy()
+            except RuntimeError:
+                pass
+        self.actors = []
+        self.ego = None
+        self.targets = []
+
+        if self.world is not None and self.original_settings is not None:
+            try:
+                self.world.apply_settings(self.original_settings)
+            except RuntimeError:
+                pass
+
+    def _spawn_vehicle(self, transform, blueprint_filter, role_name):
+        blueprints = list(get_actor_blueprints(self.world, blueprint_filter, "All"))
+        if not blueprints:
+            raise RuntimeError("no vehicle blueprint matches '{}'".format(blueprint_filter))
+        blueprint = random.choice(blueprints)
+        blueprint.set_attribute("role_name", role_name)
+        if blueprint.has_attribute("color"):
+            colors = blueprint.get_attribute("color").recommended_values
+            blueprint.set_attribute("color", random.choice(colors))
+        if blueprint.has_attribute("driver_id"):
+            driver_ids = blueprint.get_attribute("driver_id").recommended_values
+            blueprint.set_attribute("driver_id", random.choice(driver_ids))
+        if blueprint.has_attribute("is_invincible"):
+            blueprint.set_attribute("is_invincible", "false")
+
+        actor = self.world.try_spawn_actor(blueprint, transform)
+        if actor is None:
+            raise RuntimeError("failed to spawn {} at {}".format(role_name, transform))
+        self._modify_vehicle_physics(actor)
+        self.actors.append(actor)
+        return actor
+
+    @staticmethod
+    def _modify_vehicle_physics(actor):
+        try:
+            physics_control = actor.get_physics_control()
+            physics_control.use_sweep_wheel_collision = True
+            actor.apply_physics_control(physics_control)
+        except RuntimeError:
+            pass

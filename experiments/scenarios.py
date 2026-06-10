@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import math
+from typing import Optional
+
+from utils.carla_setup import setup_carla_path
+
+setup_carla_path()
+
+import carla
+
+from perception.truth import extract_target_state
+
+
+class BaseScenario:
+    def __init__(self, config):
+        self.config = config
+        self.experiment_world = None
+        self.ego = None
+
+    def setup(self, experiment_world):
+        raise NotImplementedError
+
+    def update(self, frame: int, sim_time: float):
+        raise NotImplementedError
+
+    def get_truth_target(self, sim_time: float):
+        raise NotImplementedError
+
+    def teardown(self):
+        pass
+
+
+class AEBScenario(BaseScenario):
+    def __init__(self, config):
+        super().__init__(config)
+        self.lead = None
+        self.braking_started = False
+
+    def setup(self, experiment_world):
+        self.experiment_world = experiment_world
+        ego_transform = find_straight_spawn(experiment_world.map)
+        lead_transform = transform_ahead(
+            experiment_world.map,
+            ego_transform,
+            distance=self.config.lead_initial_distance_m,
+        )
+        self.ego = experiment_world.spawn_ego(ego_transform)
+        self.lead = experiment_world.spawn_target(lead_transform, role_name="brake_lead")
+        set_initial_speed(self.ego, self.config.cruise_speed_mps)
+        set_initial_speed(self.lead, self.config.cruise_speed_mps * self.config.target_speed_ratio)
+        return self
+
+    def update(self, frame: int, sim_time: float):
+        if sim_time >= self.config.aeb_trigger_time:
+            self.braking_started = True
+            self.lead.apply_control(carla.VehicleControl(throttle=0.0, brake=self.config.aeb_lead_brake))
+        else:
+            self.lead.apply_control(
+                speed_hold_control(self.lead, self.config.cruise_speed_mps * self.config.target_speed_ratio)
+            )
+
+    def get_truth_target(self, sim_time: float):
+        return extract_target_state(
+            self.lead,
+            self.ego,
+            self.experiment_world.map,
+            sim_time,
+        )
+
+
+class CutInScenario(BaseScenario):
+    def __init__(self, config):
+        super().__init__(config)
+        self.cut_in = None
+        self.initial_abs_lateral_offset: Optional[float] = None
+        self.merge_started = False
+        self.merge_complete = False
+
+    def setup(self, experiment_world):
+        self.experiment_world = experiment_world
+        ego_transform, cut_in_transform = find_adjacent_lane_pair(
+            experiment_world.map,
+            ego_advance_m=self.config.cut_in_ego_advance_m,
+            target_advance_m=self.config.cut_in_target_advance_m,
+        )
+        self.ego = experiment_world.spawn_ego(ego_transform)
+        self.cut_in = experiment_world.spawn_target(cut_in_transform, role_name="cut_in")
+        set_initial_speed(self.ego, self.config.cruise_speed_mps)
+        set_initial_speed(self.cut_in, self.config.cruise_speed_mps * self.config.target_speed_ratio)
+        return self
+
+    def update(self, frame: int, sim_time: float):
+        if sim_time >= self.config.cut_in_trigger_time:
+            self.merge_started = True
+        if self.merge_started:
+            lateral = self._signed_lateral_offset_from_ego()
+            self.merge_complete = self.merge_complete or abs(lateral) < 0.35
+            if self.merge_complete:
+                self.cut_in.apply_control(
+                    speed_hold_control(self.cut_in, self.config.cruise_speed_mps * self.config.target_speed_ratio)
+                )
+            else:
+                steer = self.config.cut_in_steer if lateral < 0.0 else -self.config.cut_in_steer
+                hold = speed_hold_control(
+                    self.cut_in,
+                    self.config.cruise_speed_mps * self.config.target_speed_ratio,
+                    base_throttle=self.config.cut_in_merge_throttle,
+                    max_throttle=max(0.50, self.config.cut_in_merge_throttle),
+                    max_brake=0.15,
+                )
+                self.cut_in.apply_control(
+                    carla.VehicleControl(throttle=hold.throttle, steer=steer, brake=hold.brake)
+                )
+        else:
+            self.cut_in.apply_control(
+                speed_hold_control(self.cut_in, self.config.cruise_speed_mps * self.config.target_speed_ratio)
+            )
+
+    def get_truth_target(self, sim_time: float):
+        target = extract_target_state(
+            self.cut_in,
+            self.ego,
+            self.experiment_world.map,
+            sim_time,
+        )
+        current_abs_offset = abs(target.lateral_offset)
+        if self.initial_abs_lateral_offset is None:
+            self.initial_abs_lateral_offset = current_abs_offset
+        target.lateral_offset = max(0.0, self.initial_abs_lateral_offset - current_abs_offset)
+        return target
+
+    def _cut_in_is_left_of_ego(self) -> bool:
+        return self._signed_lateral_offset_from_ego() < 0.0
+
+    def _signed_lateral_offset_from_ego(self) -> float:
+        ego_transform = self.ego.get_transform()
+        rel = self.cut_in.get_location() - ego_transform.location
+        right = ego_transform.get_right_vector()
+        return rel.x * right.x + rel.y * right.y + rel.z * right.z
+
+
+def create_scenario(config):
+    if config.scenario in ("aeb", "brake"):
+        return AEBScenario(config)
+    if config.scenario == "cut_in":
+        return CutInScenario(config)
+    raise ValueError("unknown scenario '{}'".format(config.scenario))
+
+
+def find_straight_spawn(carla_map, min_straight_distance_m: float = 90.0):
+    spawn_points = carla_map.get_spawn_points()
+    for transform in spawn_points:
+        waypoint = carla_map.get_waypoint(transform.location, project_to_road=True)
+        if waypoint is None:
+            continue
+        next_points = waypoint.next(min_straight_distance_m)
+        if not next_points:
+            continue
+        yaw_diff = abs(normalize_degrees(next_points[0].transform.rotation.yaw - waypoint.transform.rotation.yaw))
+        if yaw_diff < 5.0:
+            transform.location.z += 0.3
+            return transform
+    if not spawn_points:
+        raise RuntimeError("map has no vehicle spawn points")
+    fallback = spawn_points[0]
+    fallback.location.z += 0.3
+    return fallback
+
+
+def find_adjacent_lane_pair(carla_map, ego_advance_m: float = 18.0, target_advance_m: float = 45.0):
+    spawn_points = carla_map.get_spawn_points()
+    for transform in spawn_points:
+        ego_wp = carla_map.get_waypoint(transform.location, project_to_road=True)
+        if ego_wp is None:
+            continue
+        if not is_straight_segment(ego_wp, max(90.0, target_advance_m + 35.0)):
+            continue
+        for adjacent_wp in (ego_wp.get_left_lane(), ego_wp.get_right_lane()):
+            if adjacent_wp is None or adjacent_wp.lane_type != carla.LaneType.Driving:
+                continue
+            if ego_wp.lane_id * adjacent_wp.lane_id < 0:
+                continue
+            if abs(normalize_degrees(adjacent_wp.transform.rotation.yaw - ego_wp.transform.rotation.yaw)) > 5.0:
+                continue
+            if not is_straight_segment(adjacent_wp, max(90.0, target_advance_m + 35.0)):
+                continue
+            ego_next = ego_wp.next(ego_advance_m)
+            cut_next = adjacent_wp.next(target_advance_m)
+            if not ego_next or not cut_next:
+                continue
+            ego_transform = ego_next[0].transform
+            cut_transform = cut_next[0].transform
+            ego_transform.location.z += 0.3
+            cut_transform.location.z += 0.3
+            return ego_transform, cut_transform
+    ego_transform = find_straight_spawn(carla_map)
+    cut_transform = transform_ahead(carla_map, ego_transform, distance=22.0)
+    return ego_transform, cut_transform
+
+
+def is_straight_segment(waypoint, distance_m: float, max_yaw_change_degrees: float = 5.0) -> bool:
+    next_points = waypoint.next(distance_m)
+    if not next_points:
+        return False
+    yaw_diff = abs(normalize_degrees(next_points[0].transform.rotation.yaw - waypoint.transform.rotation.yaw))
+    return yaw_diff <= max_yaw_change_degrees
+
+
+def transform_ahead(carla_map, transform, distance: float):
+    waypoint = carla_map.get_waypoint(transform.location, project_to_road=True)
+    if waypoint is None:
+        forward = transform.get_forward_vector()
+        location = transform.location + forward * distance
+        location.z += 0.3
+        return carla.Transform(location, transform.rotation)
+    next_points = waypoint.next(distance)
+    if not next_points:
+        forward = transform.get_forward_vector()
+        location = transform.location + forward * distance
+        location.z += 0.3
+        return carla.Transform(location, transform.rotation)
+    next_transform = next_points[0].transform
+    next_transform.location.z += 0.3
+    return next_transform
+
+
+def set_initial_speed(actor, speed_mps: float):
+    transform = actor.get_transform()
+    forward = transform.get_forward_vector()
+    actor.set_target_velocity(
+        carla.Vector3D(
+            x=forward.x * speed_mps,
+            y=forward.y * speed_mps,
+            z=forward.z * speed_mps,
+        )
+    )
+
+
+def speed_hold_control(
+    actor,
+    target_speed_mps: float,
+    base_throttle: float = 0.28,
+    max_throttle: float = 0.62,
+    max_brake: float = 0.45,
+):
+    velocity = actor.get_velocity()
+    speed = math.sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z)
+    error = target_speed_mps - speed
+    if error >= -0.4:
+        throttle = base_throttle + max(0.0, 0.08 * error)
+        return carla.VehicleControl(throttle=min(max_throttle, throttle), brake=0.0)
+    if error > -1.2:
+        return carla.VehicleControl(throttle=0.0, brake=0.0)
+    return carla.VehicleControl(throttle=0.0, brake=min(max_brake, -0.08 * (error + 1.2)))
+
+
+def normalize_degrees(angle: float) -> float:
+    while angle > 180.0:
+        angle -= 360.0
+    while angle < -180.0:
+        angle += 360.0
+    return angle

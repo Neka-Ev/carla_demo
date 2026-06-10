@@ -132,7 +132,7 @@ def game_loop(args):
                 sim_world.tick()
             clock.tick_busy_loop(60)
             vehicles = sim_world.get_actors().filter('vehicle.*')
-            if vehicles:
+            if args.debug and vehicles:
                 vehicle = vehicles[0]
                 location = vehicle.get_location()
                 print(location)
