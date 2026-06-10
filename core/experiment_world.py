@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import random
 from typing import List
 
@@ -25,6 +26,8 @@ class ExperimentWorld:
         self.sensors: List["carla.Actor"] = []
         self.ego = None
         self.targets: List["carla.Vehicle"] = []
+        self.collision_count = 0
+        self._pending_collision_events = 0
 
     def setup(self):
         world = self.client.get_world()
@@ -50,6 +53,7 @@ class ExperimentWorld:
             self.config.ego_filter,
             role_name="hero",
         )
+        self._attach_collision_sensor(self.ego)
         return self.ego
 
     def spawn_target(self, transform, role_name="target"):
@@ -88,6 +92,8 @@ class ExperimentWorld:
         self.actors = []
         self.ego = None
         self.targets = []
+        self.collision_count = 0
+        self._pending_collision_events = 0
 
         if self.world is not None and self.original_settings is not None:
             try:
@@ -116,6 +122,25 @@ class ExperimentWorld:
         self._modify_vehicle_physics(actor)
         self.actors.append(actor)
         return actor
+
+    def consume_collision_flag(self) -> bool:
+        collided = self._pending_collision_events > 0
+        self._pending_collision_events = 0
+        return collided
+
+    def _attach_collision_sensor(self, actor):
+        bp = self.world.get_blueprint_library().find("sensor.other.collision")
+        sensor = self.world.spawn_actor(bp, carla.Transform(), attach_to=actor)
+        sensor.listen(lambda event: self._on_collision(event))
+        self.sensors.append(sensor)
+
+    def _on_collision(self, event):
+        impulse = event.normal_impulse
+        intensity = math.sqrt(impulse.x * impulse.x + impulse.y * impulse.y + impulse.z * impulse.z)
+        if intensity <= 0.0:
+            return
+        self.collision_count += 1
+        self._pending_collision_events += 1
 
     @staticmethod
     def _modify_vehicle_physics(actor):

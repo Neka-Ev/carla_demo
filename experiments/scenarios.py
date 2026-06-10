@@ -9,6 +9,7 @@ setup_carla_path()
 
 import carla
 
+from control.lateral import StanleyController
 from perception.truth import extract_target_state
 
 
@@ -35,6 +36,7 @@ class AEBScenario(BaseScenario):
     def __init__(self, config):
         super().__init__(config)
         self.lead = None
+        self.lead_lateral = StanleyController()
         self.braking_started = False
 
     def setup(self, experiment_world):
@@ -52,12 +54,16 @@ class AEBScenario(BaseScenario):
         return self
 
     def update(self, frame: int, sim_time: float):
+        steer = lane_center_steer(self.lead, self.experiment_world.map, self.lead_lateral)
         if sim_time >= self.config.aeb_trigger_time:
             self.braking_started = True
-            self.lead.apply_control(carla.VehicleControl(throttle=0.0, brake=self.config.aeb_lead_brake))
-        else:
             self.lead.apply_control(
-                speed_hold_control(self.lead, self.config.cruise_speed_mps * self.config.target_speed_ratio)
+                carla.VehicleControl(throttle=0.0, steer=steer, brake=self.config.aeb_lead_brake)
+            )
+        else:
+            control = speed_hold_control(self.lead, self.config.cruise_speed_mps * self.config.target_speed_ratio)
+            self.lead.apply_control(
+                carla.VehicleControl(throttle=control.throttle, steer=steer, brake=control.brake)
             )
 
     def get_truth_target(self, sim_time: float):
@@ -159,13 +165,13 @@ def find_straight_spawn(carla_map, min_straight_distance_m: float = 90.0):
             continue
         yaw_diff = abs(normalize_degrees(next_points[0].transform.rotation.yaw - waypoint.transform.rotation.yaw))
         if yaw_diff < 5.0:
-            transform.location.z += 0.3
-            return transform
+            return spawn_transform_from_waypoint(waypoint)
     if not spawn_points:
         raise RuntimeError("map has no vehicle spawn points")
-    fallback = spawn_points[0]
-    fallback.location.z += 0.3
-    return fallback
+    fallback_wp = carla_map.get_waypoint(spawn_points[0].location, project_to_road=True)
+    if fallback_wp is not None:
+        return spawn_transform_from_waypoint(fallback_wp)
+    return elevated_transform(spawn_points[0])
 
 
 def find_adjacent_lane_pair(carla_map, ego_advance_m: float = 18.0, target_advance_m: float = 45.0):
@@ -189,10 +195,8 @@ def find_adjacent_lane_pair(carla_map, ego_advance_m: float = 18.0, target_advan
             cut_next = adjacent_wp.next(target_advance_m)
             if not ego_next or not cut_next:
                 continue
-            ego_transform = ego_next[0].transform
-            cut_transform = cut_next[0].transform
-            ego_transform.location.z += 0.3
-            cut_transform.location.z += 0.3
+            ego_transform = spawn_transform_from_waypoint(ego_next[0])
+            cut_transform = spawn_transform_from_waypoint(cut_next[0])
             return ego_transform, cut_transform
     ego_transform = find_straight_spawn(carla_map)
     cut_transform = transform_ahead(carla_map, ego_transform, distance=22.0)
@@ -220,9 +224,22 @@ def transform_ahead(carla_map, transform, distance: float):
         location = transform.location + forward * distance
         location.z += 0.3
         return carla.Transform(location, transform.rotation)
-    next_transform = next_points[0].transform
-    next_transform.location.z += 0.3
-    return next_transform
+    return spawn_transform_from_waypoint(next_points[0])
+
+
+def spawn_transform_from_waypoint(waypoint):
+    """Place vehicles on the lane centerline so front/rear straight paths match."""
+    transform = waypoint.transform
+    return elevated_transform(transform)
+
+
+def elevated_transform(transform, z_offset: float = 0.3):
+    location = transform.location
+    rotation = transform.rotation
+    return carla.Transform(
+        carla.Location(x=location.x, y=location.y, z=location.z + z_offset),
+        carla.Rotation(pitch=rotation.pitch, yaw=rotation.yaw, roll=rotation.roll),
+    )
 
 
 def set_initial_speed(actor, speed_mps: float):
@@ -237,6 +254,15 @@ def set_initial_speed(actor, speed_mps: float):
     )
 
 
+def lane_center_steer(actor, carla_map, lateral_controller: StanleyController) -> float:
+    return lateral_controller.run_step(actor, carla_map, actor_speed_mps(actor))
+
+
+def actor_speed_mps(actor) -> float:
+    velocity = actor.get_velocity()
+    return math.sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z)
+
+
 def speed_hold_control(
     actor,
     target_speed_mps: float,
@@ -244,8 +270,7 @@ def speed_hold_control(
     max_throttle: float = 0.62,
     max_brake: float = 0.45,
 ):
-    velocity = actor.get_velocity()
-    speed = math.sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z)
+    speed = actor_speed_mps(actor)
     error = target_speed_mps - speed
     if error >= -0.4:
         throttle = base_throttle + max(0.0, 0.08 * error)

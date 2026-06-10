@@ -83,7 +83,8 @@ def run_single_experiment(client, config):
                 experiment_world.map,
             )
             experiment_world.ego.apply_control(control)
-            logger.record(frame, ego_state, truth_target, degraded, control)
+            collision_flag = experiment_world.consume_collision_flag()
+            logger.record(frame, ego_state, truth_target, degraded, control, collision_flag)
 
             if visualizer is not None:
                 if not visualizer.tick(
@@ -109,6 +110,11 @@ def run_single_experiment(client, config):
                         control.steer,
                     )
                 )
+
+            if collision_flag:
+                if config.debug:
+                    print("  collision detected; ending {} at frame {}".format(config.name, frame))
+                break
 
         csv_path = logger.save()
         summary = compute_summary(config, logger.rows)

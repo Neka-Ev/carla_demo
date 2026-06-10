@@ -28,7 +28,7 @@ class ExperimentConfig:
     cruise_speed_mps: float = 22.22
     warmup_ticks: int = 20
     aeb_trigger_time: float = 4.0
-    cut_in_trigger_time: float = 3.8
+    cut_in_trigger_time: float = 5
     lead_initial_distance_m: float = 62.0
     cut_in_ego_advance_m: float = 18.0
     cut_in_target_advance_m: float = 58.0
@@ -89,8 +89,8 @@ def make_default_experiment_matrix() -> List[ExperimentConfig]:
             name="highway_brake_delay",
             scenario="brake",
             group="Visibility + delay",
-            visibility_limit_m=48.0,
-            delay_seconds=0.35,
+            visibility_limit_m=35.0,
+            delay_seconds=0.50,
             intent_threshold_m=0.0,
             cruise_speed_mps=22.22,
             aeb_trigger_time=4.0,

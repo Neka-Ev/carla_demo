@@ -100,11 +100,11 @@ carla_demo/
 推荐命令：
 
 ```bash
-py -3 experiment_main.py
-py -3 experiment_main.py --only highway_cut_in_no_delay
-py -3 experiment_main.py --only highway_cut_in_delay
-py -3 experiment_main.py --only highway_brake_no_delay
-py -3 experiment_main.py --only highway_brake_delay
+python experiment_main.py
+python experiment_main.py --only highway_cut_in_no_delay
+python experiment_main.py --only highway_cut_in_delay
+python experiment_main.py --only highway_brake_no_delay
+python experiment_main.py --only highway_brake_delay
 ```
 
 ## 4. 当前代码情况

@@ -24,7 +24,7 @@ class PIDCarFollowingController:
         emergency_distance: float = 7.0,
         emergency_ttc: float = 1.25,
         emergency_brake: float = 0.85,
-        soft_ttc: float = 4.0,
+        soft_ttc: float = 5.0,
         distance_hysteresis_m: float = 14.0,
         cruise_feedforward_throttle: float = 0.30,
         max_throttle: float = 0.72,

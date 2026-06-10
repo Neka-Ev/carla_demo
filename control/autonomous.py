@@ -23,7 +23,7 @@ class AutonomousController:
             degraded_perception,
             self.config.fixed_delta_seconds,
         )
-        if self.config.debug or self.config.visualize:
+        if self.config.debug:
             self._draw_lateral_debug(ego_actor)
         return carla.VehicleControl(throttle=throttle, steer=steer, brake=brake)
 
