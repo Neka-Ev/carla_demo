@@ -1188,3 +1188,283 @@ python experiment_main.py --only highway_brake_no_delay --headless --debug
 - `Relative_Distance_Truth < 1m` 时，`Semantic_Depth_Source` 是否为 `depth_eval_too_close`。
 - 接近阶段是否不再长期输出约 31m 的有效距离。
 - 如果传感器无法可靠测距，应表现为 miss，而不是输出稳定错误值。
+
+## 2026-06-12 第十三阶段：相机分辨率与帧同步修复
+
+### 背景
+
+参考 CARLA 相机数据与显示窗口分辨率不匹配可能导致画面异常的问题，本阶段不继续调整测距阈值，而是先修复语义/深度测距链路的底层一致性：
+
+- 采样相机分辨率默认从 `640x360` 调整为 `1280x720`。
+- `select_configs()` 会把 `sensor_image_width` / `sensor_image_height` 与命令行 `--res` 的显示分辨率对齐。
+- 语义图、深度图和 RGB 图现在按 CARLA `frame` 取同一仿真帧的数据。
+- 只有语义图与深度图 frame 一致、图像尺寸一致时，才会计算 `Semantic_Depth_Distance`。
+- 若帧或分辨率不一致，该帧会输出 `sensor_frame_miss`、`sensor_frame_mismatch` 或 `sensor_resolution_mismatch`，不再沿用上一帧的距离。
+
+### 本次改动
+
+1. `experiments/configs.py`
+   - 默认采样分辨率改为 `1280x720`。
+   - 新增 `sensor_frame_timeout_s = 0.15`。
+   - 运行参数中的 `--res` 同步影响采样相机分辨率。
+
+2. `sensors/quality.py`
+   - 新增同帧采样逻辑，`SensorQualitySampler.sample(..., frame=snapshot.frame)` 会等待对应 CARLA frame 的 RGB / depth / semantic 数据。
+   - 深度和语义图必须同 frame、同尺寸才允许组合测距。
+   - CSV 指标新增：
+     - `Sensor_Frame`
+     - `RGB_Frame`
+     - `Depth_Frame`
+     - `Semantic_Frame`
+     - `Sensor_Image_Width`
+     - `Sensor_Image_Height`
+     - `Sensor_Frame_Sync`
+     - `Sensor_Resolution_Match`
+
+3. `core/experiment_visualization.py`
+   - 可视化 RGB / depth / semantic 相机统一使用采样器同款前向安装位姿。
+   - 可视化相机输出尺寸改为与各自绘制面板精确匹配，避免显示端缩放不一致干扰判断。
+
+4. `experiments/logging.py`
+   - summary 新增：
+     - `sensor_frame_sync_rate`
+     - `sensor_resolution_match_rate`
+
+### 已验证
+
+```powershell
+python -m py_compile experiments/configs.py experiments/logging.py sensors/quality.py perception/degradation.py experiments/runner.py core/experiment_visualization.py experiment_main.py
+conda run -n carla_demo python -m pytest tests/test_longitudinal.py
+```
+
+结果：
+
+- 语法检查通过。
+- `tests/test_longitudinal.py` 通过，3 passed。
+
+### 下一步建议
+
+重新运行：
+
+```powershell
+python experiment_main.py --only highway_brake_no_delay --headless --debug
+```
+
+重点查看：
+
+- `Sensor_Frame_Sync` 是否大多数为 `1`。
+- `Sensor_Resolution_Match` 是否为 `1`。
+- `Depth_Frame` 与 `Semantic_Frame` 是否等于 `Sensor_Frame`。
+- `Semantic_Depth_Source` 是否还大量出现 frame/resolution mismatch。
+- 若同步率正常但测距仍有大误差，再继续检查深度 raw 编码、连通域目标选择和 bumper-to-camera 距离口径。
+
+## 2026-06-12 第十四阶段：近距离 7m 假距离与 mask 碎片修复
+
+### 最新数据判断
+
+重新运行 `highway_brake_no_delay` 后，新的 CSV 显示：
+
+- `Sensor_Frame_Sync = 1` 覆盖全部帧。
+- `Sensor_Resolution_Match = 1` 覆盖全部帧。
+- `Depth_Frame` / `Semantic_Frame` 与 `Sensor_Frame` 一致。
+- `Semantic_Depth_Decoder` 全程稳定为 `rgb`。
+
+因此，本轮可以基本排除“分辨率不匹配”和“语义/深度跨帧拼接”作为主要原因。
+
+近距离段仍然出现 6-8m 的假距离。例如 `Relative_Distance_Truth` 约 1-5m 时，`Semantic_Depth_Distance` 仍可能在 6-8m，甚至更远。结合 CSV 可见，这些帧经常具有如下特征：
+
+- `Semantic_Total_Vehicle_Pixels` 已经达到几千，说明目标或车辆语义区域在图像中非常明显。
+- `Semantic_Vehicle_Pixels` 只有几十到一百多，说明实际被选中测距的 mask 只是全图车辆区域中的很小碎片。
+- `Semantic_Depth_Source` 在 `target_roi_semantic_depth`、`truth_gated_semantic_depth`、`semantic_component_depth` 之间跳变。
+
+因此，最早全图 mask 方式下“一开始测距约 7m”和当前近距离阶段“真值接近 0 时测距靠近 7m”并非完全巧合。二者的共同点都是：测距不是来自稳定锁定的前车后表面，而是来自错误或残缺的车辆语义像素。早期是全图 mask 混入无关近处车辆像素；现在是近距离时 ROI/连通域只剩局部边缘碎片或错误深度区域。
+
+### 本次修复
+
+1. 近距离组件误差阈值收紧。
+
+新增配置：
+
+```python
+sensor_near_distance_threshold_m = 15.0
+sensor_near_component_max_truth_error_m = 4.0
+```
+
+当真值距离小于 15m 时，如果候选连通域深度与真值差异超过 4m，则不再把它当作有效目标组件。这样可以拒绝 `truth=2m, depth=17m` 这类明显错误但此前仍会通过的样本。
+
+2. 近距离小碎片 mask 拒绝。
+
+新增配置：
+
+```python
+sensor_near_min_selected_vehicle_fraction = 0.03
+```
+
+当真值距离小于 15m，且全图车辆像素已经很多时，如果选中 mask 只占全图车辆语义像素的极小比例，则标记为碎片，不再输出有效测距。
+
+新增来源标记包括：
+
+- `semantic_component_fragment`
+- `target_roi_fragment`
+- `truth_gated_fragment`
+
+这些帧表示“看到了车辆语义，但选中的测距区域不可靠”，比继续输出 7m 假距离更适合后续分析。
+
+3. 新增深度分布诊断字段。
+
+CSV 新增：
+
+- `Semantic_Selected_Vehicle_Fraction`
+- `Semantic_Depth_P10`
+- `Semantic_Depth_P50`
+- `Semantic_Depth_P90`
+
+下一轮可以用这些字段判断：
+
+- 选中 mask 是否只是很小碎片。
+- 车辆语义区域内深度跨度是否过大。
+- 当前距离估计来自近表面、中心表面，还是远处边缘。
+
+### 已验证
+
+```powershell
+python -m py_compile experiments/configs.py experiments/logging.py sensors/quality.py perception/degradation.py experiments/runner.py core/experiment_visualization.py experiment_main.py
+conda run -n carla_demo python -m pytest tests/test_longitudinal.py
+```
+
+结果：
+
+- 语法检查通过。
+- `tests/test_longitudinal.py` 通过，3 passed。
+
+### 下一步建议
+
+重新运行：
+
+```powershell
+python experiment_main.py --only highway_brake_no_delay --headless --debug
+```
+
+重点查看：
+
+- 近距离 6-8m 假距离是否减少。
+- `Semantic_Depth_Source` 是否出现 `*_fragment`，这说明旧逻辑原本会把碎片当作有效距离。
+- `Semantic_Selected_Vehicle_Fraction` 在假距离附近是否很低。
+- `Semantic_Depth_P10/P50/P90` 是否跨度很大；若跨度很大，说明单一分位数不足以表示目标距离。
+
+## 2026-06-12 第十五阶段：传感器 miss / fragment 的短时 fallback 控制
+
+### 背景
+
+当前纵向控制器 `PIDCarFollowingController` 并不直接读取传感器图像，而是读取 `DegradedPerception`：
+
+```text
+perceived_distance
+perceived_v
+perceived_a
+```
+
+刹车逻辑同时依赖距离和前车速度：
+
+- 如果没有 `detected_lead_id`、`perceived_distance` 或 `perceived_v`，控制器认为没有可靠前车，回到巡航控制。
+- 如果有前车，则根据 `desired_distance = ego_speed * t_gap + d_min`、闭合速度和 TTC 计算跟车减速度。
+- 当 `distance < emergency_distance` 或距离不足且 TTC 很短时，触发紧急制动。
+
+因此，启用 `--use-sensor-perception` 后，一旦近距离阶段传感器输出 miss / fragment，旧逻辑会直接变成 `sensor_miss`，控制器认为“没有可靠前车”，反而继续巡航，导致无法刹住。
+
+### 本次修复
+
+在 `PerceptionDegrader` 中增加一个轻量 fallback 层，仅在 `use_sensor_perception=True` 时生效：
+
+1. 传感器距离有效时，缓存最近一次有效目标：
+   - target id
+   - 时间戳
+   - 传感器估计距离
+   - 前车速度/加速度
+   - 原始传感器来源
+
+2. 后续短时间内如果传感器 miss / fragment：
+   - 不立刻返回 `sensor_miss`。
+   - 如果还是同一个目标，且距离上次有效传感器帧未超过保持窗口，则使用简单相对运动模型预测距离：
+
+```text
+predicted_distance = last_sensor_distance
+                   + (lead_v - ego_v) * age
+                   + 0.5 * lead_a * age^2
+```
+
+3. fallback 输出：
+
+```text
+degradation_reason = sensor_fallback
+perception_source = sensor_fallback
+detected_lead_id = target id
+perceived_distance = predicted_distance
+perceived_v = lead_v
+```
+
+这样控制器仍然知道前方有车，并会继续根据预测距离、前车速度和 TTC 制动。
+
+### 新增配置
+
+```python
+sensor_fallback_enabled = True
+sensor_fallback_hold_seconds = 0.7
+sensor_fallback_max_distance_m = 80.0
+```
+
+含义：
+
+- `sensor_fallback_enabled`：是否启用短时 fallback。
+- `sensor_fallback_hold_seconds`：传感器 miss 后最多保持上一目标多久。
+- `sensor_fallback_max_distance_m`：预测距离超过该值时不再使用 fallback。
+
+### 日志变化
+
+CSV 新增：
+
+- `Perception_Source`
+
+注意区分：
+
+- `Sensor_Perception_Source`：原始传感器采样器给出的来源，例如 `semantic_component_fragment`、`semantic_depth_miss`。
+- `Perception_Source`：最终进入控制器的来源，例如 `sensor_estimated`、`sensor_fallback`、`truth_degraded`。
+
+summary 新增：
+
+- `sensor_fallback_used_rate`
+
+### 已验证
+
+```powershell
+python -m py_compile experiments/configs.py experiments/logging.py perception/degradation.py tests/test_perception_degradation.py
+conda run -n carla_demo python -m pytest tests/test_longitudinal.py tests/test_perception_degradation.py
+```
+
+结果：
+
+- 语法检查通过。
+- 5 个测试通过。
+
+### 下一步建议
+
+运行传感器接管控制实验：
+
+```powershell
+python experiment_main.py --only highway_brake_no_delay --headless --debug --use-sensor-perception
+```
+
+重点查看：
+
+- `Degradation_Reason` 是否在近距离 miss / fragment 时从 `sensor_miss` 变为 `sensor_fallback`。
+- `Perception_Source` 是否出现 `sensor_fallback`。
+- `Sensor_Perception_Source` 是否仍能显示原始传感器失败原因。
+- `Brake` 是否在 fallback 阶段继续上升。
+- `Collision_Flag` 和 `min_relative_distance` 是否改善。
+
+如果 fallback 后仍撞车，需要继续判断是：
+
+- 传感器最后一次有效距离本身已经偏大，导致 fallback 起点错误；
+- fallback 保持窗口过短；
+- 控制器 `emergency_distance` / `emergency_ttc` 对当前速度过保守不足；
+- 或者近距离阶段需要直接引入“最近一次看到目标后强制 AEB”的更保守策略。

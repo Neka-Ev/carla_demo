@@ -13,6 +13,7 @@ setup_carla_path()
 
 import carla
 from carla import ColorConverter as cc
+from sensors.quality import front_camera_transform
 
 try:
     import numpy as np
@@ -86,40 +87,35 @@ class ExperimentVisualizer:
     def _spawn_sensors(self):
         world = self.experiment_world.world
         blueprints = world.get_blueprint_library()
-        image_w = max(320, int(self.width * 0.64))
-        image_h = max(240, int(self.height * 0.68))
-        thumb_w = max(240, self.width - image_w - 36)
-        thumb_h = max(150, int((self.height - 84) / 3))
-
-        front_transform = carla.Transform(carla.Location(x=1.6, z=1.7), carla.Rotation(pitch=-5.0))
-        roof_transform = carla.Transform(carla.Location(x=0.0, z=2.4), carla.Rotation(pitch=-12.0))
+        layout = self._layout()
+        camera_transform = front_camera_transform(self.experiment_world.ego)
 
         self._spawn_camera(
             blueprints,
             "sensor.camera.rgb",
             "Front RGB",
             "rgb",
-            front_transform,
-            image_w,
-            image_h,
+            camera_transform,
+            layout["rgb"].width,
+            layout["rgb"].height,
         )
         self._spawn_camera(
             blueprints,
             "sensor.camera.depth",
             "Depth",
             "depth",
-            roof_transform,
-            thumb_w,
-            thumb_h,
+            camera_transform,
+            layout["depth"].width,
+            layout["depth"].height,
         )
         self._spawn_camera(
             blueprints,
             "sensor.camera.semantic_segmentation",
             "Semantic",
             "semantic",
-            roof_transform,
-            thumb_w,
-            thumb_h,
+            camera_transform,
+            layout["semantic"].width,
+            layout["semantic"].height,
         )
 
     def _spawn_camera(self, blueprints, sensor_type, title, mode, transform, width, height):
@@ -128,9 +124,11 @@ class ExperimentVisualizer:
             blueprint.set_attribute("image_size_x", str(width))
             blueprint.set_attribute("image_size_y", str(height))
             if blueprint.has_attribute("fov"):
-                blueprint.set_attribute("fov", "90")
+                blueprint.set_attribute("fov", str(float(getattr(self.config, "sensor_fov", 90.0))))
             if blueprint.has_attribute("gamma"):
                 blueprint.set_attribute("gamma", "2.2")
+            if blueprint.has_attribute("sensor_tick"):
+                blueprint.set_attribute("sensor_tick", str(self.config.fixed_delta_seconds))
             self._spawn_sensor(blueprint, title, mode, transform)
         except Exception as exc:
             self._add_failed_view(title, mode, exc)
@@ -201,23 +199,32 @@ class ExperimentVisualizer:
 
     def _render(self, frame, sim_elapsed, ego_state, truth_target, degraded, control):
         self.display.fill((18, 20, 22))
+        layout = self._layout()
+        self._draw_panel(self.views[0] if self.views else None, layout["rgb"])
+
+        for idx, view in enumerate(self.views[1:3]):
+            self._draw_panel(view, layout["depth"] if idx == 0 else layout["semantic"])
+
+        self._draw_birdseye(layout["bird"], truth_target, degraded)
+        self._draw_status(layout["status"], frame, sim_elapsed, ego_state, truth_target, degraded, control)
+
+    def _layout(self):
         margin = 12
         main_rect = pygame.Rect(margin, margin, int(self.width * 0.68), self.height - margin * 2)
         side_x = main_rect.right + 12
         side_w = self.width - side_x - 12
         main_h = int(self.height * 0.66)
-        self._draw_panel(self.views[0] if self.views else None, pygame.Rect(margin, margin, main_rect.width, main_h))
-
         thumb_h = max(150, int((self.height - 48) / 3))
-        for idx, view in enumerate(self.views[1:3]):
-            y = 12 + idx * (thumb_h + 12)
-            self._draw_panel(view, pygame.Rect(side_x, y, side_w, thumb_h))
-
-        bird_rect = pygame.Rect(side_x, 12 + 2 * (thumb_h + 12), side_w, self.height - (12 + 2 * (thumb_h + 12)) - 12)
-        self._draw_birdseye(bird_rect, truth_target, degraded)
-
-        info_rect = pygame.Rect(12, main_h + 24, main_rect.width, self.height - main_h - 36)
-        self._draw_status(info_rect, frame, sim_elapsed, ego_state, truth_target, degraded, control)
+        depth_rect = pygame.Rect(side_x, 12, side_w, thumb_h)
+        semantic_rect = pygame.Rect(side_x, 12 + thumb_h + 12, side_w, thumb_h)
+        bird_y = 12 + 2 * (thumb_h + 12)
+        return {
+            "rgb": pygame.Rect(margin, margin, main_rect.width, main_h),
+            "depth": depth_rect,
+            "semantic": semantic_rect,
+            "bird": pygame.Rect(side_x, bird_y, side_w, self.height - bird_y - 12),
+            "status": pygame.Rect(12, main_h + 24, main_rect.width, self.height - main_h - 36),
+        }
 
     def _draw_panel(self, view: Optional[SensorView], rect):
         pygame.draw.rect(self.display, (30, 34, 38), rect, border_radius=4)

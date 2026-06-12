@@ -50,9 +50,10 @@ class ExperimentConfig:
     sun_altitude_angle: Optional[float] = None
     collect_sensor_metrics: bool = True
     use_sensor_perception: bool = False
-    sensor_image_width: int = 640
-    sensor_image_height: int = 360
+    sensor_image_width: int = 1280
+    sensor_image_height: int = 720
     sensor_fov: float = 90.0
+    sensor_frame_timeout_s: float = 0.15
     sensor_min_vehicle_pixels: int = 40
     sensor_min_detection_distance_m: float = 0.5
     sensor_depth_percentile: float = 50.0
@@ -65,7 +66,13 @@ class ExperimentConfig:
     sensor_depth_decoder_lock_error_m: float = 8.0
     sensor_depth_decoder_lock_min_distance_m: float = 20.0
     sensor_component_max_truth_error_m: float = 18.0
+    sensor_near_distance_threshold_m: float = 15.0
+    sensor_near_component_max_truth_error_m: float = 4.0
+    sensor_near_min_selected_vehicle_fraction: float = 0.03
     sensor_min_truth_distance_for_depth_eval_m: float = 1.0
+    sensor_fallback_enabled: bool = True
+    sensor_fallback_hold_seconds: float = 0.7
+    sensor_fallback_max_distance_m: float = 80.0
 
     @property
     def fixed_delta_seconds(self) -> float:
@@ -223,6 +230,8 @@ def select_configs(
             visualize=visualize,
             display_width=display_width,
             display_height=display_height,
+            sensor_image_width=display_width,
+            sensor_image_height=display_height,
             stop_on_collision=stop_on_collision,
             use_sensor_perception=use_sensor_perception,
         )

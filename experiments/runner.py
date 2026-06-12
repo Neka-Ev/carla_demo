@@ -77,7 +77,7 @@ def run_single_experiment(client, config):
                 sim_time,
             )
             truth_target = scenario.get_truth_target(sim_time)
-            sensor_metrics = sensor_sampler.sample(truth_target)
+            sensor_metrics = sensor_sampler.sample(truth_target, frame=getattr(snapshot, "frame", None))
             degraded = degrader.step(ego_state, truth_target, sensor_metrics)
             control = controller.run_step(
                 experiment_world.ego,

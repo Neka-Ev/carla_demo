@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import queue
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -30,6 +31,26 @@ class SensorQualityMetrics:
     semantic_depth_source: str = "none"
     semantic_depth_decoder: str = "none"
     sensor_detection_flag: int = 0
+    sensor_frame: Optional[int] = None
+    rgb_frame: Optional[int] = None
+    depth_frame: Optional[int] = None
+    semantic_frame: Optional[int] = None
+    sensor_image_width: Optional[int] = None
+    sensor_image_height: Optional[int] = None
+    sensor_frame_sync: int = 0
+    sensor_resolution_match: int = 0
+    semantic_selected_vehicle_fraction: Optional[float] = None
+    semantic_depth_p10: Optional[float] = None
+    semantic_depth_p50: Optional[float] = None
+    semantic_depth_p90: Optional[float] = None
+
+
+def front_camera_transform(ego_actor) -> "carla.Transform":
+    ego_extent_x = getattr(ego_actor.bounding_box.extent, "x", 2.4)
+    return carla.Transform(
+        carla.Location(x=ego_extent_x + 0.35, z=1.7),
+        carla.Rotation(pitch=-3.0),
+    )
 
 
 class SensorQualitySampler:
@@ -41,9 +62,9 @@ class SensorQualitySampler:
         self.experiment_world = experiment_world
         self.config = config
         self.enabled = bool(getattr(config, "collect_sensor_metrics", False))
-        self.rgb_queue = queue.Queue(maxsize=2)
-        self.depth_queue = queue.Queue(maxsize=2)
-        self.semantic_queue = queue.Queue(maxsize=2)
+        self.rgb_queue = queue.Queue(maxsize=8)
+        self.depth_queue = queue.Queue(maxsize=8)
+        self.semantic_queue = queue.Queue(maxsize=8)
         self._camera_transform = None
         self._camera_actor = None
         self._locked_depth_decoder = None
@@ -55,11 +76,7 @@ class SensorQualitySampler:
             return self
         world = self.experiment_world.world
         blueprints = world.get_blueprint_library()
-        ego_extent_x = getattr(self.experiment_world.ego.bounding_box.extent, "x", 2.4)
-        camera_transform = carla.Transform(
-            carla.Location(x=ego_extent_x + 0.35, z=1.7),
-            carla.Rotation(pitch=-3.0),
-        )
+        camera_transform = front_camera_transform(self.experiment_world.ego)
         self._camera_transform = camera_transform
         self._camera_actor = self._spawn_camera(
             blueprints.find("sensor.camera.rgb"),
@@ -78,14 +95,22 @@ class SensorQualitySampler:
         )
         return self
 
-    def sample(self, truth_target=None) -> SensorQualityMetrics:
+    def sample(self, truth_target=None, frame=None) -> SensorQualityMetrics:
         if not self.enabled:
             return SensorQualityMetrics()
 
         metrics = SensorQualityMetrics()
-        rgb = self._latest(self.rgb_queue)
-        depth = self._latest(self.depth_queue)
-        semantic = self._latest(self.semantic_queue)
+        metrics.sensor_frame = self._safe_int(frame)
+        rgb, depth, semantic = self._synchronized_images(frame)
+        metrics.rgb_frame = self._image_frame(rgb)
+        metrics.depth_frame = self._image_frame(depth)
+        metrics.semantic_frame = self._image_frame(semantic)
+        if semantic is not None:
+            metrics.sensor_image_width = int(semantic.width)
+            metrics.sensor_image_height = int(semantic.height)
+        elif depth is not None:
+            metrics.sensor_image_width = int(depth.width)
+            metrics.sensor_image_height = int(depth.height)
 
         if rgb is not None:
             metrics.rgb_brightness, metrics.rgb_contrast = self._rgb_metrics(rgb)
@@ -95,7 +120,16 @@ class SensorQualitySampler:
 
         semantic_mask = None
         selected_depth_m = None
+        semantic_source = "semantic_depth_miss"
         truth_distance = getattr(truth_target, "distance", None) if truth_target is not None else None
+        alignment_ok, alignment_source = self._depth_semantic_aligned(depth, semantic)
+        metrics.sensor_frame_sync = int(alignment_ok)
+        metrics.sensor_resolution_match = int(
+            depth is not None
+            and semantic is not None
+            and int(depth.width) == int(semantic.width)
+            and int(depth.height) == int(semantic.height)
+        )
         if self._truth_distance_too_close(truth_distance):
             metrics.semantic_total_vehicle_pixels = (
                 self._semantic_vehicle_pixels_from_image(semantic) if semantic is not None else self._last_metrics.semantic_total_vehicle_pixels
@@ -103,12 +137,12 @@ class SensorQualitySampler:
             metrics.semantic_vehicle_pixels = 0
             metrics.sensor_perception_source = "depth_eval_too_close"
             metrics.semantic_depth_source = "depth_eval_too_close"
-            metrics.semantic_depth_decoder = self._locked_depth_decoder or str(getattr(self.config, "sensor_depth_decoder", "auto"))
+            metrics.semantic_depth_decoder = self._decoder_status()
             metrics.sensor_detection_flag = 0
             self._last_metrics = metrics
             return metrics
 
-        if semantic is not None:
+        if semantic is not None and alignment_ok:
             depth_candidates = self._decode_depth_candidates(depth) if depth is not None else {}
             (
                 semantic_mask,
@@ -118,28 +152,46 @@ class SensorQualitySampler:
                 selected_depth_m,
                 metrics.semantic_depth_decoder,
             ) = self._semantic_vehicle_mask(semantic, truth_target, depth_candidates, truth_distance)
+        elif semantic is not None:
+            metrics.semantic_total_vehicle_pixels = self._semantic_vehicle_pixels_from_image(semantic)
+            metrics.semantic_vehicle_pixels = 0
+            semantic_source = alignment_source
+            metrics.semantic_depth_decoder = self._decoder_status()
         else:
-            metrics.semantic_total_vehicle_pixels = self._last_metrics.semantic_total_vehicle_pixels
-            metrics.semantic_vehicle_pixels = self._last_metrics.semantic_vehicle_pixels
-            semantic_source = self._last_metrics.semantic_depth_source
-            metrics.semantic_depth_decoder = self._last_metrics.semantic_depth_decoder
+            metrics.semantic_total_vehicle_pixels = None
+            metrics.semantic_vehicle_pixels = 0
+            semantic_source = "semantic_frame_miss"
+            metrics.semantic_depth_decoder = self._decoder_status()
 
-        if depth is not None and selected_depth_m is None:
+        if alignment_ok and depth is not None and selected_depth_m is None:
             selected_depth_m = self._decode_depth(depth)
 
-        if selected_depth_m is not None and semantic_mask is not None:
+        if str(semantic_source).endswith("_fragment"):
+            metrics.semantic_depth_distance = None
+            metrics.semantic_vehicle_pixels = int(np.count_nonzero(semantic_mask)) if semantic_mask is not None else 0
+            depth_source = semantic_source
+        elif selected_depth_m is not None and semantic_mask is not None:
             (
                 metrics.semantic_depth_distance,
                 metrics.semantic_vehicle_pixels,
                 depth_source,
+                metrics.semantic_depth_p10,
+                metrics.semantic_depth_p50,
+                metrics.semantic_depth_p90,
             ) = self._semantic_depth_distance(selected_depth_m, semantic_mask)
             if depth_source == "semantic_depth":
                 depth_source = semantic_source
             elif semantic_source.startswith("target_roi") or semantic_source.startswith("truth_gated"):
                 depth_source = semantic_source
         else:
-            metrics.semantic_depth_distance = self._last_metrics.semantic_depth_distance
-            depth_source = self._last_metrics.semantic_depth_source
+            metrics.semantic_depth_distance = None
+            depth_source = semantic_source or alignment_source
+
+        if metrics.semantic_total_vehicle_pixels:
+            metrics.semantic_selected_vehicle_fraction = (
+                float(metrics.semantic_vehicle_pixels or 0)
+                / float(metrics.semantic_total_vehicle_pixels)
+            )
 
         if metrics.semantic_depth_distance is not None:
             metrics.sensor_estimated_distance = metrics.semantic_depth_distance
@@ -203,6 +255,72 @@ class SensorQualitySampler:
                 break
         return latest
 
+    def _synchronized_images(self, expected_frame):
+        timeout_s = float(getattr(self.config, "sensor_frame_timeout_s", 0.15))
+        return (
+            self._latest_for_frame(self.rgb_queue, expected_frame, timeout_s),
+            self._latest_for_frame(self.depth_queue, expected_frame, timeout_s),
+            self._latest_for_frame(self.semantic_queue, expected_frame, timeout_s),
+        )
+
+    @staticmethod
+    def _latest_for_frame(inbox, expected_frame, timeout_s):
+        if expected_frame is None:
+            return SensorQualitySampler._latest(inbox)
+
+        try:
+            expected = int(expected_frame)
+        except (TypeError, ValueError):
+            return SensorQualitySampler._latest(inbox)
+
+        latest = None
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            try:
+                data = inbox.get_nowait()
+            except queue.Empty:
+                if latest is not None and getattr(latest, "frame", None) >= expected:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                try:
+                    data = inbox.get(timeout=min(0.01, remaining))
+                except queue.Empty:
+                    continue
+            latest = data
+            if getattr(latest, "frame", None) >= expected:
+                break
+
+        if latest is None or getattr(latest, "frame", None) != expected:
+            return None
+        return latest
+
+    @staticmethod
+    def _image_frame(image):
+        if image is None:
+            return None
+        return SensorQualitySampler._safe_int(getattr(image, "frame", None))
+
+    @staticmethod
+    def _safe_int(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _depth_semantic_aligned(depth, semantic):
+        if depth is None or semantic is None:
+            return False, "sensor_frame_miss"
+        if int(depth.width) != int(semantic.width) or int(depth.height) != int(semantic.height):
+            return False, "sensor_resolution_mismatch"
+        depth_frame = getattr(depth, "frame", None)
+        semantic_frame = getattr(semantic, "frame", None)
+        if depth_frame is not None and semantic_frame is not None and depth_frame != semantic_frame:
+            return False, "sensor_frame_mismatch"
+        return True, "sensor_frame_synced"
+
     @staticmethod
     def _rgb_metrics(image):
         image.convert(cc.Raw)
@@ -217,6 +335,15 @@ class SensorQualitySampler:
         component_result = self._component_vehicle_mask(vehicle_mask, depth_candidates or {}, truth_distance)
         if component_result is not None:
             target_mask, depth_m, decoder_name = component_result
+            if self._near_fragment_mask(target_mask, total_pixels, truth_distance):
+                return (
+                    target_mask,
+                    total_pixels,
+                    int(np.count_nonzero(target_mask)),
+                    "semantic_component_fragment",
+                    depth_m,
+                    decoder_name,
+                )
             return (
                 target_mask,
                 total_pixels,
@@ -226,11 +353,20 @@ class SensorQualitySampler:
                 decoder_name,
             )
 
-        depth_m = self._choose_depth_candidate(depth_candidates or {}, vehicle_mask, truth_distance)[0]
+        depth_m, decoder_name, _ = self._choose_depth_candidate(depth_candidates or {}, vehicle_mask, truth_distance)
         target_mask, target_source = self._target_roi_vehicle_mask(image, vehicle_mask, truth_target)
         if target_source == "target_roi_semantic_depth":
             target_mask = self._filter_mask_by_truth_depth(target_mask, depth_m, truth_distance)
             target_pixels = int(np.count_nonzero(target_mask)) if target_mask is not None else 0
+            if self._near_fragment_mask(target_mask, total_pixels, truth_distance):
+                return (
+                    target_mask,
+                    total_pixels,
+                    target_pixels,
+                    "target_roi_fragment",
+                    depth_m,
+                    decoder_name,
+                )
             if target_pixels >= int(self.config.sensor_min_vehicle_pixels):
                 return (
                     target_mask,
@@ -238,19 +374,28 @@ class SensorQualitySampler:
                     target_pixels,
                     "target_roi_semantic_depth",
                     depth_m,
-                    "auto",
+                    decoder_name,
                 )
             target_source = "target_roi_depth_rejected"
 
         gated_mask = self._truth_gated_vehicle_mask(vehicle_mask, depth_m, truth_distance)
         if gated_mask is not None:
+            if self._near_fragment_mask(gated_mask, total_pixels, truth_distance):
+                return (
+                    gated_mask,
+                    total_pixels,
+                    int(np.count_nonzero(gated_mask)),
+                    "truth_gated_fragment",
+                    depth_m,
+                    decoder_name,
+                )
             return (
                 gated_mask,
                 total_pixels,
                 int(np.count_nonzero(gated_mask)),
                 "truth_gated_semantic_depth",
                 depth_m,
-                "auto",
+                decoder_name,
             )
 
         if target_source is not None:
@@ -261,7 +406,7 @@ class SensorQualitySampler:
                 target_pixels,
                 target_source,
                 depth_m,
-                "auto",
+                decoder_name,
             )
 
         fallback_mask = vehicle_mask.copy()
@@ -276,7 +421,7 @@ class SensorQualitySampler:
             int(np.count_nonzero(fallback_mask)),
             "semantic_depth",
             depth_m,
-            "auto",
+            decoder_name,
         )
 
     @classmethod
@@ -295,7 +440,7 @@ class SensorQualitySampler:
     def _semantic_depth_distance(self, depth_m, vehicle_mask):
         vehicle_pixels = int(np.count_nonzero(vehicle_mask))
         if vehicle_pixels < int(self.config.sensor_min_vehicle_pixels):
-            return None, vehicle_pixels, "semantic_depth_miss"
+            return None, vehicle_pixels, "semantic_depth_miss", None, None, None
 
         values = depth_m[vehicle_mask]
         values = values[np.isfinite(values)]
@@ -304,11 +449,14 @@ class SensorQualitySampler:
             & (values <= float(self.config.sensor_max_detection_distance_m))
         ]
         if values.size == 0:
-            return None, vehicle_pixels, "semantic_depth_invalid"
+            return None, vehicle_pixels, "semantic_depth_invalid", None, None, None
         percentile = float(np.clip(self.config.sensor_depth_percentile, 0.0, 100.0))
         distance = float(np.percentile(values, percentile))
         distance = max(0.0, distance - float(self.config.sensor_depth_distance_offset_m))
-        return distance, vehicle_pixels, "semantic_depth"
+        p10 = float(np.percentile(values, 10.0))
+        p50 = float(np.percentile(values, 50.0))
+        p90 = float(np.percentile(values, 90.0))
+        return distance, vehicle_pixels, "semantic_depth", p10, p50, p90
 
     @staticmethod
     def _decode_depth(depth_image):
@@ -354,10 +502,39 @@ class SensorQualitySampler:
                 best = (score, component, depth_m, decoder_name)
         if best is None:
             return None
-        if truth_distance is not None and best[0] > float(self.config.sensor_component_max_truth_error_m):
+        if truth_distance is not None and best[0] > self._component_truth_error_limit(truth_distance):
             return None
         self._maybe_lock_depth_decoder(best[3], best[0], truth_distance)
         return best[1], best[2], best[3]
+
+    def _component_truth_error_limit(self, truth_distance):
+        limit = float(self.config.sensor_component_max_truth_error_m)
+        try:
+            truth = float(truth_distance)
+        except (TypeError, ValueError):
+            return limit
+        if truth <= float(getattr(self.config, "sensor_near_distance_threshold_m", 15.0)):
+            limit = min(
+                limit,
+                float(getattr(self.config, "sensor_near_component_max_truth_error_m", 4.0)),
+            )
+        return limit
+
+    def _near_fragment_mask(self, mask, total_pixels, truth_distance):
+        if mask is None:
+            return False
+        try:
+            truth = float(truth_distance)
+        except (TypeError, ValueError):
+            return False
+        if truth > float(getattr(self.config, "sensor_near_distance_threshold_m", 15.0)):
+            return False
+        total = int(total_pixels or 0)
+        if total <= int(self.config.sensor_min_vehicle_pixels) * 4:
+            return False
+        selected = int(np.count_nonzero(mask))
+        fraction = selected / float(total)
+        return fraction < float(getattr(self.config, "sensor_near_min_selected_vehicle_fraction", 0.03))
 
     def _choose_depth_candidate(self, depth_candidates, mask, truth_distance):
         decoder_name = self._configured_depth_decoder()
@@ -387,6 +564,9 @@ class SensorQualitySampler:
         if configured in ("bgr", "rgb"):
             return configured
         return "auto"
+
+    def _decoder_status(self):
+        return self._locked_depth_decoder or str(getattr(self.config, "sensor_depth_decoder", "auto"))
 
     def _maybe_lock_depth_decoder(self, decoder_name, error, truth_distance):
         if decoder_name not in ("bgr", "rgb") or self._locked_depth_decoder:

@@ -49,10 +49,23 @@ CSV_FIELDS = [
     "Sensor_Estimated_Distance",
     "Sensor_Distance_Error",
     "Sensor_Perception_Source",
+    "Perception_Source",
     "Sensor_Perception_Used",
     "Semantic_Depth_Distance",
     "Semantic_Depth_Source",
     "Semantic_Depth_Decoder",
+    "Sensor_Frame",
+    "RGB_Frame",
+    "Depth_Frame",
+    "Semantic_Frame",
+    "Sensor_Image_Width",
+    "Sensor_Image_Height",
+    "Sensor_Frame_Sync",
+    "Sensor_Resolution_Match",
+    "Semantic_Selected_Vehicle_Fraction",
+    "Semantic_Depth_P10",
+    "Semantic_Depth_P50",
+    "Semantic_Depth_P90",
 ]
 
 
@@ -108,10 +121,23 @@ class CSVLogger:
                 "Sensor_Estimated_Distance": degraded.sensor_estimated_distance,
                 "Sensor_Distance_Error": distance_error(degraded.sensor_estimated_distance, truth_distance),
                 "Sensor_Perception_Source": metric_value(sensor_metrics, "sensor_perception_source"),
+                "Perception_Source": getattr(degraded, "perception_source", ""),
                 "Sensor_Perception_Used": degraded.sensor_perception_used,
                 "Semantic_Depth_Distance": metric_value(sensor_metrics, "semantic_depth_distance"),
                 "Semantic_Depth_Source": metric_value(sensor_metrics, "semantic_depth_source"),
                 "Semantic_Depth_Decoder": metric_value(sensor_metrics, "semantic_depth_decoder"),
+                "Sensor_Frame": metric_value(sensor_metrics, "sensor_frame"),
+                "RGB_Frame": metric_value(sensor_metrics, "rgb_frame"),
+                "Depth_Frame": metric_value(sensor_metrics, "depth_frame"),
+                "Semantic_Frame": metric_value(sensor_metrics, "semantic_frame"),
+                "Sensor_Image_Width": metric_value(sensor_metrics, "sensor_image_width"),
+                "Sensor_Image_Height": metric_value(sensor_metrics, "sensor_image_height"),
+                "Sensor_Frame_Sync": metric_value(sensor_metrics, "sensor_frame_sync"),
+                "Sensor_Resolution_Match": metric_value(sensor_metrics, "sensor_resolution_match"),
+                "Semantic_Selected_Vehicle_Fraction": metric_value(sensor_metrics, "semantic_selected_vehicle_fraction"),
+                "Semantic_Depth_P10": metric_value(sensor_metrics, "semantic_depth_p10"),
+                "Semantic_Depth_P50": metric_value(sensor_metrics, "semantic_depth_p50"),
+                "Semantic_Depth_P90": metric_value(sensor_metrics, "semantic_depth_p90"),
             }
         )
 
@@ -149,6 +175,12 @@ def compute_summary(config, rows: Iterable[Dict[str, object]]) -> Dict[str, obje
     semantic_vehicle_pixels = [float_value(row.get("Semantic_Vehicle_Pixels")) for row in rows]
     sensor_distance_errors = [float_value(row.get("Sensor_Distance_Error")) for row in rows]
     sensor_used_flags = [int_value(row.get("Sensor_Perception_Used")) for row in rows]
+    sensor_frame_sync_flags = [int_value(row.get("Sensor_Frame_Sync")) for row in rows]
+    sensor_resolution_match_flags = [int_value(row.get("Sensor_Resolution_Match")) for row in rows]
+    sensor_fallback_flags = [
+        1 if str(row.get("Perception_Source", "")) == "sensor_fallback" else 0
+        for row in rows
+    ]
     semantic_depth_errors = [
         distance_error(row.get("Semantic_Depth_Distance"), row.get("Relative_Distance_Truth"))
         for row in rows
@@ -162,6 +194,8 @@ def compute_summary(config, rows: Iterable[Dict[str, object]]) -> Dict[str, obje
     valid_semantic_vehicle_pixels = [v for v in semantic_vehicle_pixels if v is not None]
     valid_sensor_distance_errors = [v for v in sensor_distance_errors if v is not None]
     valid_sensor_used_flags = [v for v in sensor_used_flags if v is not None]
+    valid_sensor_frame_sync_flags = [v for v in sensor_frame_sync_flags if v is not None]
+    valid_sensor_resolution_match_flags = [v for v in sensor_resolution_match_flags if v is not None]
     valid_semantic_depth_errors = [v for v in semantic_depth_errors if v is not None]
     return {
         "experiment": config.name,
@@ -190,6 +224,9 @@ def compute_summary(config, rows: Iterable[Dict[str, object]]) -> Dict[str, obje
         "sensor_perception_used_rate": mean(valid_sensor_used_flags),
         "sensor_distance_mae": mean([abs(v) for v in valid_sensor_distance_errors]),
         "sensor_distance_error_std": std(valid_sensor_distance_errors),
+        "sensor_frame_sync_rate": mean(valid_sensor_frame_sync_flags),
+        "sensor_resolution_match_rate": mean(valid_sensor_resolution_match_flags),
+        "sensor_fallback_used_rate": mean(sensor_fallback_flags),
         "semantic_depth_mae": mean([abs(v) for v in valid_semantic_depth_errors]),
         "semantic_depth_error_std": std(valid_semantic_depth_errors),
     }

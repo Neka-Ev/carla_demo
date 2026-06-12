@@ -15,6 +15,9 @@ class DegradationConfig:
     intent_threshold_m: float
     use_sensor_perception: bool = True
     target_switch_hold_frames: int = 3
+    sensor_fallback_enabled: bool = True
+    sensor_fallback_hold_seconds: float = 0.7
+    sensor_fallback_max_distance_m: float = 80.0
 
     @property
     def delay_steps(self) -> int:
@@ -28,6 +31,12 @@ class PerceptionDegrader:
         self._confirmed_target_id: Optional[int] = None
         self._candidate_target_id: Optional[int] = None
         self._candidate_frames = 0
+        self._last_sensor_target_id: Optional[int] = None
+        self._last_sensor_t: Optional[float] = None
+        self._last_sensor_distance: Optional[float] = None
+        self._last_sensor_v: Optional[float] = None
+        self._last_sensor_a: Optional[float] = None
+        self._last_sensor_source: str = "none"
 
     @classmethod
     def from_experiment_config(cls, config):
@@ -41,6 +50,9 @@ class PerceptionDegrader:
                     getattr(config, "use_sensor_perception", True)
                     and getattr(config, "collect_sensor_metrics", False)
                 ),
+                sensor_fallback_enabled=getattr(config, "sensor_fallback_enabled", True),
+                sensor_fallback_hold_seconds=getattr(config, "sensor_fallback_hold_seconds", 0.7),
+                sensor_fallback_max_distance_m=getattr(config, "sensor_fallback_max_distance_m", 80.0),
             )
         )
 
@@ -62,6 +74,8 @@ class PerceptionDegrader:
             delayed = replace(delayed, degradation_reason="delayed")
         elif delayed.degradation_reason == "sensor_estimated":
             delayed = replace(delayed, degradation_reason="sensor_estimated_delayed")
+        elif delayed.degradation_reason == "sensor_fallback":
+            delayed = replace(delayed, degradation_reason="sensor_fallback_delayed")
         return delayed
 
     def _make_current_packet(
@@ -88,11 +102,25 @@ class PerceptionDegrader:
         sensor_used = 0
         if self.config.use_sensor_perception:
             if sensor_distance is None:
+                fallback = self._sensor_fallback_packet(
+                    ego_state,
+                    target_state,
+                    is_target_changing,
+                    sensor_metrics,
+                )
+                if fallback is not None:
+                    return fallback
                 return self._empty_packet(ego_state.t, "sensor_miss", sensor_metrics)
             perceived_distance = sensor_distance
             perception_source = self._sensor_source(sensor_metrics)
             degradation_reason = "sensor_estimated"
             sensor_used = 1
+            self._remember_sensor_target(
+                target_state,
+                ego_state.t,
+                sensor_distance,
+                perception_source,
+            )
 
         return DegradedPerception(
             t=ego_state.t,
@@ -108,6 +136,63 @@ class PerceptionDegrader:
             sensor_estimated_distance=sensor_distance,
             sensor_vehicle_pixels=sensor_pixels,
             sensor_perception_used=sensor_used,
+        )
+
+    def _remember_sensor_target(self, target_state, timestamp, distance, source):
+        try:
+            sensor_distance = float(distance)
+        except (TypeError, ValueError):
+            return
+        self._last_sensor_target_id = target_state.actor_id
+        self._last_sensor_t = float(timestamp)
+        self._last_sensor_distance = sensor_distance
+        self._last_sensor_v = target_state.v
+        self._last_sensor_a = target_state.a
+        self._last_sensor_source = source or "sensor_estimated"
+
+    def _sensor_fallback_packet(
+        self,
+        ego_state: VehicleState,
+        target_state: TargetVehicleState,
+        is_target_changing: bool,
+        sensor_metrics=None,
+    ) -> Optional[DegradedPerception]:
+        if not self.config.sensor_fallback_enabled:
+            return None
+        if self._last_sensor_target_id != target_state.actor_id:
+            return None
+        if self._last_sensor_t is None or self._last_sensor_distance is None:
+            return None
+        age = max(0.0, float(ego_state.t) - float(self._last_sensor_t))
+        if age > float(self.config.sensor_fallback_hold_seconds):
+            return None
+
+        lead_v = target_state.v if target_state.v is not None else self._last_sensor_v
+        lead_a = target_state.a if target_state.a is not None else self._last_sensor_a
+        if lead_v is None:
+            return None
+
+        relative_v = float(lead_v) - float(ego_state.v)
+        relative_a = float(lead_a or 0.0)
+        predicted_distance = float(self._last_sensor_distance) + relative_v * age + 0.5 * relative_a * age * age
+        predicted_distance = max(0.0, predicted_distance)
+        if predicted_distance > float(self.config.sensor_fallback_max_distance_m):
+            return None
+
+        return DegradedPerception(
+            t=ego_state.t,
+            detected_lead_id=target_state.actor_id,
+            perceived_v=lead_v,
+            perceived_distance=predicted_distance,
+            perceived_a=lead_a,
+            is_target_changing=is_target_changing,
+            degradation_reason="sensor_fallback",
+            delay_steps=self.config.delay_steps,
+            visibility_limit_m=self.config.visibility_limit_m,
+            perception_source="sensor_fallback",
+            sensor_estimated_distance=predicted_distance,
+            sensor_vehicle_pixels=self._sensor_vehicle_pixels(sensor_metrics),
+            sensor_perception_used=1,
         )
 
     def _update_target_switch(self, target_state: TargetVehicleState) -> bool:
