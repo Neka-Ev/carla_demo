@@ -24,8 +24,8 @@ class PIDCarFollowingController:
         emergency_distance: float = 7.0,
         emergency_ttc: float = 1.25,
         emergency_brake: float = 0.85,
-        soft_ttc: float = 5.0,
-        distance_hysteresis_m: float = 14.0,
+        soft_ttc: float = 3.0,
+        distance_hysteresis_m: float = 8.0,
         cruise_feedforward_throttle: float = 0.30,
         max_throttle: float = 0.72,
         stopped_speed_mps: float = 0.8,
@@ -98,7 +98,7 @@ class PIDCarFollowingController:
         closing_speed = ego_state.v - lead_v
         ttc = distance / closing_speed if closing_speed > 0.01 else math.inf
 
-        if distance > desired_distance + self.distance_hysteresis_m and ttc > self.soft_ttc:
+        if distance > desired_distance + self.distance_hysteresis_m:
             self.integral = decay_towards_zero(self.integral, 0.92)
             return self._cruise_accel(ego_state.v)
 
@@ -108,7 +108,7 @@ class PIDCarFollowingController:
 
         derivative_term = 0.0 if self.derivative_freeze_frames > 0 else -closing_speed
         follow_accel = self.kp * distance_error + self.ki * self.integral + self.kd * derivative_term
-        if perception.perceived_a is not None and perception.perceived_a < -0.5:
+        if perception.perceived_a is not None and perception.perceived_a < -0.5 and distance < desired_distance + 8.0:
             follow_accel += 0.25 * perception.perceived_a
         if self.derivative_freeze_frames > 0:
             self.derivative_freeze_frames -= 1
@@ -144,7 +144,7 @@ class PIDCarFollowingController:
             return throttle, brake
         closing_speed = ego_state.v - lead_v
         ttc = distance / closing_speed if closing_speed > 0.01 else math.inf
-        if distance < self.emergency_distance or ttc < self.emergency_ttc:
+        if distance < self.emergency_distance or (distance < ego_state.v * self.t_gap + self.d_min and ttc < self.emergency_ttc):
             return 0.0, max(brake, self.emergency_brake)
         return throttle, brake
 

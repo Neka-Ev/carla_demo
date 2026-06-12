@@ -49,6 +49,10 @@ class DegradedPerception:
     degradation_reason: str
     delay_steps: int
     visibility_limit_m: float
+    perception_source: str = "truth_degraded"
+    sensor_estimated_distance: Optional[float] = None
+    sensor_vehicle_pixels: Optional[int] = None
+    sensor_perception_used: int = 0
 
 
 @dataclass

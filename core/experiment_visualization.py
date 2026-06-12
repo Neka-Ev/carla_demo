@@ -408,7 +408,7 @@ class ExperimentVisualizer:
             degraded.delay_steps,
             degraded.visibility_limit_m,
             degraded.is_target_changing,
-        )
+        ) + "  source={}".format(getattr(degraded, "perception_source", "truth_degraded"))
 
     def _handle_events(self):
         for event in pygame.event.get():

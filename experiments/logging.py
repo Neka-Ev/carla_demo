@@ -37,6 +37,22 @@ CSV_FIELDS = [
     "Visibility_Limit_M",
     "Delay_Steps",
     "Collision_Flag",
+    "Weather_Preset",
+    "Fog_Density",
+    "Precipitation",
+    "Wetness",
+    "RGB_Brightness",
+    "RGB_Contrast",
+    "Semantic_Total_Vehicle_Pixels",
+    "Semantic_Vehicle_Pixels",
+    "Sensor_Detection_Flag",
+    "Sensor_Estimated_Distance",
+    "Sensor_Distance_Error",
+    "Sensor_Perception_Source",
+    "Sensor_Perception_Used",
+    "Semantic_Depth_Distance",
+    "Semantic_Depth_Source",
+    "Semantic_Depth_Decoder",
 ]
 
 
@@ -45,7 +61,7 @@ class CSVLogger:
         self.config = config
         self.rows: List[Dict[str, object]] = []
 
-    def record(self, frame, ego_state, truth_target, degraded, control, collision_flag=False):
+    def record(self, frame, ego_state, truth_target, degraded, control, collision_flag=False, sensor_metrics=None):
         truth_distance = truth_target.distance if truth_target is not None else None
         truth_lead_v = truth_target.v if truth_target is not None else None
         truth_lead_a = truth_target.a if truth_target is not None else None
@@ -80,6 +96,22 @@ class CSVLogger:
                 "Visibility_Limit_M": degraded.visibility_limit_m,
                 "Delay_Steps": degraded.delay_steps,
                 "Collision_Flag": int(collision_flag),
+                "Weather_Preset": getattr(self.config, "weather_preset", ""),
+                "Fog_Density": getattr(self.config, "fog_density", None),
+                "Precipitation": getattr(self.config, "precipitation", None),
+                "Wetness": getattr(self.config, "wetness", None),
+                "RGB_Brightness": metric_value(sensor_metrics, "rgb_brightness"),
+                "RGB_Contrast": metric_value(sensor_metrics, "rgb_contrast"),
+                "Semantic_Total_Vehicle_Pixels": metric_value(sensor_metrics, "semantic_total_vehicle_pixels"),
+                "Semantic_Vehicle_Pixels": metric_value(sensor_metrics, "semantic_vehicle_pixels"),
+                "Sensor_Detection_Flag": metric_value(sensor_metrics, "sensor_detection_flag"),
+                "Sensor_Estimated_Distance": degraded.sensor_estimated_distance,
+                "Sensor_Distance_Error": distance_error(degraded.sensor_estimated_distance, truth_distance),
+                "Sensor_Perception_Source": metric_value(sensor_metrics, "sensor_perception_source"),
+                "Sensor_Perception_Used": degraded.sensor_perception_used,
+                "Semantic_Depth_Distance": metric_value(sensor_metrics, "semantic_depth_distance"),
+                "Semantic_Depth_Source": metric_value(sensor_metrics, "semantic_depth_source"),
+                "Semantic_Depth_Decoder": metric_value(sensor_metrics, "semantic_depth_decoder"),
             }
         )
 
@@ -109,13 +141,36 @@ def compute_summary(config, rows: Iterable[Dict[str, object]]) -> Dict[str, obje
         for row in rows
         if str(row["Lead_ID_Perceived"]) != ""
     ]
+    sensor_detection_flags = [int_value(row.get("Sensor_Detection_Flag")) for row in rows]
+    sensor_detection_flags = [v for v in sensor_detection_flags if v is not None]
+    rgb_brightness = [float_value(row.get("RGB_Brightness")) for row in rows]
+    rgb_contrast = [float_value(row.get("RGB_Contrast")) for row in rows]
+    semantic_total_vehicle_pixels = [float_value(row.get("Semantic_Total_Vehicle_Pixels")) for row in rows]
+    semantic_vehicle_pixels = [float_value(row.get("Semantic_Vehicle_Pixels")) for row in rows]
+    sensor_distance_errors = [float_value(row.get("Sensor_Distance_Error")) for row in rows]
+    sensor_used_flags = [int_value(row.get("Sensor_Perception_Used")) for row in rows]
+    semantic_depth_errors = [
+        distance_error(row.get("Semantic_Depth_Distance"), row.get("Relative_Distance_Truth"))
+        for row in rows
+    ]
     valid_acc = [v for v in accelerations if v is not None]
     valid_speeds = [v for v in speeds if v is not None]
     valid_distances = [v for v in distances if v is not None]
+    valid_rgb_brightness = [v for v in rgb_brightness if v is not None]
+    valid_rgb_contrast = [v for v in rgb_contrast if v is not None]
+    valid_semantic_total_vehicle_pixels = [v for v in semantic_total_vehicle_pixels if v is not None]
+    valid_semantic_vehicle_pixels = [v for v in semantic_vehicle_pixels if v is not None]
+    valid_sensor_distance_errors = [v for v in sensor_distance_errors if v is not None]
+    valid_sensor_used_flags = [v for v in sensor_used_flags if v is not None]
+    valid_semantic_depth_errors = [v for v in semantic_depth_errors if v is not None]
     return {
         "experiment": config.name,
         "scenario": config.scenario,
         "group": config.group,
+        "weather_preset": getattr(config, "weather_preset", ""),
+        "fog_density": getattr(config, "fog_density", None),
+        "precipitation": getattr(config, "precipitation", None),
+        "wetness": getattr(config, "wetness", None),
         "min_ttc": min(ttcs) if ttcs else None,
         "min_relative_distance": min(valid_distances) if valid_distances else None,
         "max_deceleration": min(valid_acc) if valid_acc else None,
@@ -127,6 +182,16 @@ def compute_summary(config, rows: Iterable[Dict[str, object]]) -> Dict[str, obje
         "speed_std": std(valid_speeds),
         "target_switch_time": switch_times[0] if switch_times else None,
         "first_detection_time": detection_times[0] if detection_times else None,
+        "sensor_detection_rate": mean(sensor_detection_flags),
+        "mean_rgb_brightness": mean(valid_rgb_brightness),
+        "mean_rgb_contrast": mean(valid_rgb_contrast),
+        "mean_semantic_total_vehicle_pixels": mean(valid_semantic_total_vehicle_pixels),
+        "mean_semantic_vehicle_pixels": mean(valid_semantic_vehicle_pixels),
+        "sensor_perception_used_rate": mean(valid_sensor_used_flags),
+        "sensor_distance_mae": mean([abs(v) for v in valid_sensor_distance_errors]),
+        "sensor_distance_error_std": std(valid_sensor_distance_errors),
+        "semantic_depth_mae": mean([abs(v) for v in valid_semantic_depth_errors]),
+        "semantic_depth_error_std": std(valid_semantic_depth_errors),
     }
 
 
@@ -156,6 +221,30 @@ def float_value(value) -> Optional[float]:
         return math.inf
     try:
         return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def int_value(value) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def metric_value(metrics, attr_name):
+    if metrics is None:
+        return None
+    return getattr(metrics, attr_name, None)
+
+
+def distance_error(sensor_distance, truth_distance):
+    if sensor_distance is None or truth_distance is None:
+        return None
+    try:
+        return float(sensor_distance) - float(truth_distance)
     except (TypeError, ValueError):
         return None
 

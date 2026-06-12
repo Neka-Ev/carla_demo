@@ -82,6 +82,12 @@ class CutInScenario(BaseScenario):
         self.initial_abs_lateral_offset: Optional[float] = None
         self.merge_started = False
         self.merge_complete = False
+        self.merge_start_transform = None
+        self.merge_end_transform = None
+        self.merge_start_time = None
+        self.merge_lateral = None
+        self.merge_target_lateral = 0.0
+        self.cut_in_lateral = StanleyController()
 
     def setup(self, experiment_world):
         self.experiment_world = experiment_world
@@ -97,26 +103,22 @@ class CutInScenario(BaseScenario):
         return self
 
     def update(self, frame: int, sim_time: float):
-        if sim_time >= self.config.cut_in_trigger_time:
+        if sim_time >= self.config.cut_in_trigger_time and not self.merge_started:
             self.merge_started = True
+            self.merge_start_time = sim_time
+            self.merge_start_transform = self.cut_in.get_transform()
+            self.merge_lateral = self._signed_lateral_offset_from_ego()
+            self.merge_end_transform = self.ego.get_transform()
         if self.merge_started:
+            self._apply_scripted_lane_change(sim_time)
             lateral = self._signed_lateral_offset_from_ego()
-            self.merge_complete = self.merge_complete or abs(lateral) < 0.35
+            self.merge_complete = self.merge_complete or abs(lateral) < 0.50
             if self.merge_complete:
+                steer = lane_center_steer(self.cut_in, self.experiment_world.map, self.cut_in_lateral)
+                control = speed_hold_control(self.cut_in, self.config.cruise_speed_mps * self.config.target_speed_ratio)
+                set_initial_speed(self.cut_in, self.config.cruise_speed_mps * self.config.target_speed_ratio)
                 self.cut_in.apply_control(
-                    speed_hold_control(self.cut_in, self.config.cruise_speed_mps * self.config.target_speed_ratio)
-                )
-            else:
-                steer = self.config.cut_in_steer if lateral < 0.0 else -self.config.cut_in_steer
-                hold = speed_hold_control(
-                    self.cut_in,
-                    self.config.cruise_speed_mps * self.config.target_speed_ratio,
-                    base_throttle=self.config.cut_in_merge_throttle,
-                    max_throttle=max(0.50, self.config.cut_in_merge_throttle),
-                    max_brake=0.15,
-                )
-                self.cut_in.apply_control(
-                    carla.VehicleControl(throttle=hold.throttle, steer=steer, brake=hold.brake)
+                    carla.VehicleControl(throttle=control.throttle, steer=steer, brake=control.brake)
                 )
         else:
             self.cut_in.apply_control(
@@ -144,6 +146,53 @@ class CutInScenario(BaseScenario):
         rel = self.cut_in.get_location() - ego_transform.location
         right = ego_transform.get_right_vector()
         return rel.x * right.x + rel.y * right.y + rel.z * right.z
+
+    def _longitudinal_gap_from_ego(self) -> float:
+        ego_transform = self.ego.get_transform()
+        rel = self.cut_in.get_location() - ego_transform.location
+        forward = ego_transform.get_forward_vector()
+        return rel.x * forward.x + rel.y * forward.y + rel.z * forward.z
+
+    def _apply_scripted_lane_change(self, sim_time: float):
+        if self.merge_complete or self.merge_start_transform is None:
+            return
+        duration = max(0.1, float(self.config.cut_in_merge_duration_s))
+        start_time = self.merge_start_time if self.merge_start_time is not None else self.config.cut_in_trigger_time
+        alpha = min(1.0, max(0.0, (sim_time - start_time) / duration))
+        smooth = alpha * alpha * (3.0 - 2.0 * alpha)
+        initial_lateral = self.merge_lateral if self.merge_lateral is not None else self._signed_lateral_offset_from_ego()
+        desired_lateral = lerp(initial_lateral, self.merge_target_lateral, smooth)
+        ego_transform = self.ego.get_transform()
+        start = self.merge_start_transform
+        right = ego_transform.get_right_vector()
+        forward = ego_transform.get_forward_vector()
+        speed = self.config.cruise_speed_mps * self.config.target_speed_ratio
+        elapsed = max(0.0, sim_time - start_time)
+        longitudinal_advance = speed * elapsed
+        lateral_delta = desired_lateral - (self.merge_lateral if self.merge_lateral is not None else desired_lateral)
+        location = carla.Location(
+            x=start.location.x + forward.x * longitudinal_advance + right.x * lateral_delta,
+            y=start.location.y + forward.y * longitudinal_advance + right.y * lateral_delta,
+            z=start.location.z,
+        )
+        lateral_speed = 0.0
+        if duration > 0.0:
+            initial_lateral = self.merge_lateral if self.merge_lateral is not None else desired_lateral
+            lateral_speed = (self.merge_target_lateral - initial_lateral) / duration
+        velocity = carla.Vector3D(
+            x=forward.x * speed + right.x * lateral_speed,
+            y=forward.y * speed + right.y * lateral_speed,
+            z=0.0,
+        )
+        yaw = math.degrees(math.atan2(velocity.y, velocity.x))
+        self.cut_in.set_transform(
+            carla.Transform(
+                location,
+                carla.Rotation(pitch=ego_transform.rotation.pitch, yaw=yaw, roll=ego_transform.rotation.roll),
+            )
+        )
+        self.cut_in.set_target_velocity(velocity)
+        self.cut_in.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.0))
 
 
 def create_scenario(config):
@@ -263,6 +312,10 @@ def actor_speed_mps(actor) -> float:
     return math.sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z)
 
 
+def vector_length(vector) -> float:
+    return math.sqrt(vector.x * vector.x + vector.y * vector.y + vector.z * vector.z)
+
+
 def speed_hold_control(
     actor,
     target_speed_mps: float,
@@ -286,3 +339,12 @@ def normalize_degrees(angle: float) -> float:
     while angle < -180.0:
         angle += 360.0
     return angle
+
+
+def lerp(start: float, end: float, alpha: float) -> float:
+    return start + (end - start) * alpha
+
+
+def lerp_angle(start_degrees: float, end_degrees: float, alpha: float) -> float:
+    delta = normalize_degrees(end_degrees - start_degrees)
+    return start_degrees + delta * alpha

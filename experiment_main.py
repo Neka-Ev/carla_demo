@@ -32,8 +32,14 @@ def parse_args():
         "--only",
         choices=[
             "highway_cut_in_no_delay",
+            "highway_cut_in_delay_only",
+            "highway_cut_in_vision_weather",
+            "highway_cut_in_sensor_weather_lidar",
             "highway_cut_in_delay",
             "highway_brake_no_delay",
+            "highway_brake_delay_only",
+            "highway_brake_vision_weather",
+            "highway_brake_sensor_weather_lidar",
             "highway_brake_delay",
         ],
         help="run only one experiment",
@@ -64,6 +70,16 @@ def parse_args():
         action="store_true",
         help="print once-per-second experiment state",
     )
+    parser.add_argument(
+        "--stop-on-collision",
+        action="store_true",
+        help="end the current experiment immediately after a collision",
+    )
+    parser.add_argument(
+        "--use-sensor-perception",
+        action="store_true",
+        help="use sensor-estimated distance for control instead of the stable degradation model",
+    )
     return parser.parse_args()
 
 
@@ -91,6 +107,8 @@ def main():
         visualize=visualize,
         display_width=width,
         display_height=height,
+        stop_on_collision=args.stop_on_collision,
+        use_sensor_perception=args.use_sensor_perception,
     )
     if visualize:
         print("Live visualization enabled. Close the window or press ESC to stop a demo run.")

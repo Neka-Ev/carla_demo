@@ -40,8 +40,13 @@ class ExperimentWorld:
         settings = world.get_settings()
         settings.synchronous_mode = True
         settings.fixed_delta_seconds = self.config.fixed_delta_seconds
-        settings.no_rendering_mode = self.config.no_rendering
+        settings.no_rendering_mode = self.config.no_rendering and not getattr(
+            self.config,
+            "collect_sensor_metrics",
+            False,
+        )
         world.apply_settings(settings)
+        self._apply_weather()
 
         random.seed(self.config.seed)
         self.world.tick()
@@ -141,6 +146,24 @@ class ExperimentWorld:
             return
         self.collision_count += 1
         self._pending_collision_events += 1
+
+    def _apply_weather(self):
+        preset_name = getattr(self.config, "weather_preset", "ClearNoon")
+        weather = getattr(carla.WeatherParameters, preset_name, carla.WeatherParameters.ClearNoon)
+        for attr_name in (
+            "cloudiness",
+            "precipitation",
+            "precipitation_deposits",
+            "wind_intensity",
+            "fog_density",
+            "fog_distance",
+            "wetness",
+            "sun_altitude_angle",
+        ):
+            value = getattr(self.config, attr_name, None)
+            if value is not None and hasattr(weather, attr_name):
+                setattr(weather, attr_name, float(value))
+        self.world.set_weather(weather)
 
     @staticmethod
     def _modify_vehicle_physics(actor):

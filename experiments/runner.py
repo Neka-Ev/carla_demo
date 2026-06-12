@@ -18,6 +18,7 @@ from experiments.plotting import plot_all_results
 from experiments.scenarios import create_scenario
 from perception.degradation import PerceptionDegrader
 from perception.truth import extract_vehicle_state
+from sensors.quality import SensorQualitySampler
 
 
 def run_batch(configs: Iterable) -> List[Path]:
@@ -47,6 +48,7 @@ def run_single_experiment(client, config):
     try:
         experiment_world.setup()
         scenario.setup(experiment_world)
+        sensor_sampler = SensorQualitySampler(experiment_world, config).setup()
         visualizer = None
         if config.visualize:
             from core.experiment_visualization import ExperimentVisualizer
@@ -75,7 +77,8 @@ def run_single_experiment(client, config):
                 sim_time,
             )
             truth_target = scenario.get_truth_target(sim_time)
-            degraded = degrader.step(ego_state, truth_target)
+            sensor_metrics = sensor_sampler.sample(truth_target)
+            degraded = degrader.step(ego_state, truth_target, sensor_metrics)
             control = controller.run_step(
                 experiment_world.ego,
                 ego_state,
@@ -84,7 +87,15 @@ def run_single_experiment(client, config):
             )
             experiment_world.ego.apply_control(control)
             collision_flag = experiment_world.consume_collision_flag()
-            logger.record(frame, ego_state, truth_target, degraded, control, collision_flag)
+            logger.record(
+                frame,
+                ego_state,
+                truth_target,
+                degraded,
+                control,
+                collision_flag,
+                sensor_metrics,
+            )
 
             if visualizer is not None:
                 if not visualizer.tick(
@@ -111,7 +122,7 @@ def run_single_experiment(client, config):
                     )
                 )
 
-            if collision_flag:
+            if collision_flag and config.stop_on_collision:
                 if config.debug:
                     print("  collision detected; ending {} at frame {}".format(config.name, frame))
                 break
